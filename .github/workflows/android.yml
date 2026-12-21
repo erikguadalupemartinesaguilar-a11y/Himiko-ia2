@@ -29,11 +29,13 @@ jobs:
     timeout-minutes: 90
     env:
       # La plantilla de Tauri 2.13 genera: Gradle 9.9.2, AGP 9.5.2, Kotlin 2.2.10, compileSdk/targetSdk 37, minSdk 24.
+      # El paquete del SDK es platforms;android-37.0 (no existe platforms;android-37); Gradle resuelve
+      # compileSdk = 37 contra platforms/android-37, que se enlaza a android-37.0 en el paso de instalación.
       # AGP 9 exige JDK 17 o superior; se usa 21. Si `tauri android init` cambia de plantilla, el paso
       # "Comprobar versiones de la plantilla" falla de forma explícita.
       JAVA_VERSION: "21"
-      NDK_VERSION: "29.0.13846066"
-      ANDROID_PLATFORM: "android-37"
+      NDK_VERSION: "29.0.14206865"
+      ANDROID_PLATFORM: "android-37.0"
       ANDROID_API: "24"
       CARGO_TERM_COLOR: always
     steps:
@@ -75,10 +77,18 @@ jobs:
         run: |
           set -x
           sdkmanager --install "platform-tools" "platforms;${ANDROID_PLATFORM}" "ndk;${NDK_VERSION}" 2>&1 | tee logs/sdkmanager.log \
-            || { echo "::error::sdkmanager falló. Plataformas disponibles:"; sdkmanager --list 2>/dev/null | grep -E 'platforms;|ndk;' | head -40; exit 1; }
+            || { echo "::error::sdkmanager falló. Plataformas y NDK disponibles:"; sdkmanager --list 2>/dev/null | grep -E 'platforms;|ndk;' | sed -n '1,60p' || true; exit 1; }
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
           [ -f "$NDK/source.properties" ] || { echo "::error::NDK $NDK_VERSION no quedó instalado en $NDK"; ls "$ANDROID_HOME/ndk" || true; exit 1; }
-          [ -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM" ] || { echo "::error::Falta platforms/$ANDROID_PLATFORM"; ls "$ANDROID_HOME/platforms"; exit 1; }
+          PLATFORM_DIR="$ANDROID_HOME/platforms/$ANDROID_PLATFORM"
+          [ -d "$PLATFORM_DIR" ] || { echo "::error::Falta platforms/$ANDROID_PLATFORM"; ls "$ANDROID_HOME/platforms"; exit 1; }
+          # Gradle/AGP buscan platforms/android-37 para compileSdk = 37, pero el paquete real es
+          # platforms/android-37.0. Enlace de compatibilidad solo si falta android-37 (idempotente).
+          PLATFORM_MAJOR="${ANDROID_PLATFORM#android-}"; PLATFORM_MAJOR="${PLATFORM_MAJOR%%.*}"
+          if [ "$ANDROID_PLATFORM" != "android-$PLATFORM_MAJOR" ] && [ ! -e "$ANDROID_HOME/platforms/android-$PLATFORM_MAJOR" ]; then
+            ln -s "$ANDROID_PLATFORM" "$ANDROID_HOME/platforms/android-$PLATFORM_MAJOR"
+            echo "Enlace de compatibilidad: platforms/android-$PLATFORM_MAJOR -> $ANDROID_PLATFORM"
+          fi
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           {
             echo "NDK_HOME=$NDK"
@@ -97,11 +107,11 @@ jobs:
           {
             echo "### Entorno"
             echo '```'
-            java -version 2>&1 | head -1
+            java -version 2>&1 | sed -n '1p'
             node --version; pnpm --version
             rustc --version; cargo --version; rustc --print target-list | grep -c android | xargs echo "targets android conocidos:"
             echo "NDK: $(grep Pkg.Revision "$NDK_HOME/source.properties")"
-            "$CC_aarch64_linux_android" --version | head -1
+            "$CC_aarch64_linux_android" --version | sed -n '1p'
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           rustup target list --installed | grep -q aarch64-linux-android || { echo "::error::Falta el target aarch64-linux-android"; exit 1; }
@@ -129,18 +139,24 @@ jobs:
         run: |
           G=src-tauri/gen/android
           echo "Gradle: $(grep distributionUrl $G/gradle/wrapper/gradle-wrapper.properties | sed 's/.*gradle-//; s/-bin.zip//')"
-          echo "AGP:    $(grep -o 'com.android.tools.build:gradle:[0-9.]*' $G/build.gradle.kts | head -1)"
-          CS=$(grep -oE 'compileSdk = [0-9]+' $G/app/build.gradle.kts | grep -oE '[0-9]+')
-          WANT="${ANDROID_PLATFORM#android-}"; WANT="${WANT%.0}"
-          echo "compileSdk: $CS (instalado: $ANDROID_PLATFORM)"
-          if [ "$CS" != "$WANT" ]; then
-            echo "::error::La plantilla usa compileSdk $CS pero el workflow instala $ANDROID_PLATFORM. Cambia ANDROID_PLATFORM a android-$CS."
+          echo "AGP:    $(grep -o 'com.android.tools.build:gradle:[0-9.]*' $G/build.gradle.kts | sed -n '1p')"
+          CS=$(grep -oE 'compileSdk[[:space:]]*=[[:space:]]*[0-9]+(\.[0-9]+)?' $G/app/build.gradle.kts | sed -n '1p' | grep -oE '[0-9]+(\.[0-9]+)?' || true)
+          WANT="${ANDROID_PLATFORM#android-}"
+          WANT_MAJOR="${WANT%%.*}"
+          CS_MAJOR="${CS%%.*}"
+          echo "compileSdk: ${CS:-desconocido} (instalado: $ANDROID_PLATFORM)"
+          if [ -z "$CS" ] || [ "$CS_MAJOR" != "$WANT_MAJOR" ]; then
+            echo "::error::La plantilla usa compileSdk ${CS:-desconocido} pero el workflow instala $ANDROID_PLATFORM. Ajusta ANDROID_PLATFORM a android-${CS_MAJOR}.0 (o la versión menor correspondiente)."
+            exit 1
+          fi
+          if [ ! -e "$ANDROID_HOME/platforms/android-$CS" ] && [ ! -e "$ANDROID_HOME/platforms/android-$CS_MAJOR" ]; then
+            echo "::error::No existe platforms/android-$CS (compileSdk = $CS) ni el enlace a $ANDROID_PLATFORM"
             exit 1
           fi
           {
             echo "### Plantilla Android generada"
             echo "- Gradle: $(grep distributionUrl $G/gradle/wrapper/gradle-wrapper.properties | sed 's/.*gradle-//; s/-bin.zip//')"
-            echo "- AGP: $(grep -o 'com.android.tools.build:gradle:[0-9.]*' $G/build.gradle.kts | head -1 | cut -d: -f3)"
+            echo "- AGP: $(grep -o 'com.android.tools.build:gradle:[0-9.]*' $G/build.gradle.kts | sed -n '1p' | cut -d: -f3)"
             echo "- compileSdk: $CS"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -159,7 +175,7 @@ jobs:
       - name: Verificar el APK de depuración
         id: verify
         run: |
-          APK=$(find src-tauri/gen/android -path '*/outputs/apk/*' -name '*debug*.apk' | head -n1)
+          APK=$(find src-tauri/gen/android -path '*/outputs/apk/*' -name '*debug*.apk' -print -quit)
           [ -n "$APK" ] && [ -s "$APK" ] || { echo "::error::Gradle terminó pero no hay APK de depuración. Archivos .apk encontrados:"; find src-tauri/gen/android -name '*.apk'; exit 1; }
           BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)
           unzip -tq "$APK"
@@ -172,7 +188,7 @@ jobs:
           unzip -l "$APK" | grep -q 'classes.dex' || { echo "::error::El APK no contiene classes.dex"; exit 1; }
           "${BT}aapt2" dump badging "$APK" | tee logs/badging.txt | grep -E "^package:|sdkVersion|native-code" 
           grep -q "name='app.himiko.aihub'" logs/badging.txt || { echo "::error::El identificador del paquete no es app.himiko.aihub"; exit 1; }
-          "${BT}apksigner" verify --verbose "$APK" | tee logs/apksigner-debug.txt | head -5
+          "${BT}apksigner" verify --verbose "$APK" | tee logs/apksigner-debug.txt | sed -n '1,5p'
           mkdir -p dist && cp "$APK" dist/himiko-ai-hub-debug.apk
           {
             echo "### APK de depuración"
@@ -195,7 +211,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
         run: |
           pnpm tauri android build --apk --target aarch64 --ci 2>&1 | tee logs/tauri-android-build-release.log
-          UNSIGNED=$(find src-tauri/gen/android -path '*/outputs/apk/*' -name '*release-unsigned.apk' | head -n1)
+          UNSIGNED=$(find src-tauri/gen/android -path '*/outputs/apk/*' -name '*release-unsigned.apk' -print -quit)
           [ -n "$UNSIGNED" ] || { echo "::error::No se generó el APK de producción sin firmar"; find src-tauri/gen/android -name '*.apk'; exit 1; }
           echo "UNSIGNED_APK=$UNSIGNED" >> "$GITHUB_ENV"
 
@@ -218,7 +234,7 @@ jobs:
           "${BT}apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
             --out dist/himiko-ai-hub-release.apk "$RUNNER_TEMP/aligned.apk"
-          "${BT}apksigner" verify --verbose dist/himiko-ai-hub-release.apk | head -5
+          "${BT}apksigner" verify --verbose dist/himiko-ai-hub-release.apk | sed -n '1,5p'
 
       - name: Publicar APK de producción como artifact
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
@@ -245,7 +261,7 @@ jobs:
             echo "| Pruebas Rust | $S_TESTS | logs/cargo-test.log |"
             echo "| Rust → Android ARM64 (SQLite, libgit2, OpenSSL, ring) | $S_CANARY | logs/cargo-android-canary.log: error de C/OpenSSL = NDK o variables CC_*/ANDROID_NDK_HOME |"
             echo "| tauri android init | $S_INIT | logs/tauri-android-init.log |"
-            echo "| Versiones de la plantilla | $S_TEMPLATE | compileSdk distinto del SDK instalado |"
+            echo "| Versiones de la plantilla | $S_TEMPLATE | compileSdk distinto de la plataforma instalada ($ANDROID_PLATFORM) |"
             echo "| Gradle / tauri android build | $S_BUILD | logs/tauri-android-build-debug.log y reports de Gradle |"
             echo "| Verificación del APK | $S_VERIFY | contenido del APK |"
             echo
@@ -254,7 +270,7 @@ jobs:
           for f in logs/*.log; do
             [ -s "$f" ] && { echo "::group::Últimas líneas de $f"; tail -n 60 "$f"; echo "::endgroup::"; }
           done
-          grep -h -m5 -E "^error|error:|FAILED|What went wrong" logs/*.log | head -20 | while read -r l; do echo "::error::$l"; done || true
+          awk 'FNR == 1 { c = 0 } c < 5 && /^error|error:|FAILED|What went wrong/ { print; c++ }' logs/*.log | sed -n '1,20p' | while read -r l; do echo "::error::$l"; done || true
 
       - name: Subir registros de diagnóstico
         if: always()

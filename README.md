@@ -6,7 +6,7 @@ Documentación: `docs/INSTALACION.md`, `docs/INFORME.md`, `docs/LIMITACIONES.md`
 
 ## Instalar dependencias
 
-Requisitos: Node 22, pnpm, Rust estable, JDK 21, Android SDK (plataforma android-37) + NDK 29.0.13846066.
+Requisitos: Node 22, pnpm, Rust estable, JDK 21, Android SDK (plataforma `platforms;android-37.0`, con enlace `platforms/android-37` si Gradle busca `compileSdk = 37`) + NDK 29.0.14206865.
 
 ```bash
 pnpm install
@@ -27,7 +27,8 @@ La forma recomendada es GitHub Actions: `docs/GITHUB_ACTIONS.md`.
 En local (Linux/macOS con Android SDK y NDK instalados):
 
 ```bash
-export NDK_HOME=$ANDROID_HOME/ndk/29.0.13846066 ANDROID_NDK_HOME=$NDK_HOME
+export NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865 ANDROID_NDK_HOME=$NDK_HOME
+[ -e "$ANDROID_HOME/platforms/android-37" ] || ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
 pnpm tauri android init --ci
 python3 scripts/patch_android_manifest.py      # permite tráfico solo hacia 127.0.0.1
 python3 scripts/patch_android_bridge.py        # voz nativa y botón Atrás en MainActivity

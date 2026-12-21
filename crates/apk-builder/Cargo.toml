@@ -1,0 +1,11 @@
+[package]
+name = "apk-builder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+file-manager = { path = "../file-manager" }
+
+[dev-dependencies]
+tempfile.workspace = true

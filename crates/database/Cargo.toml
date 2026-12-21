@@ -1,0 +1,10 @@
+[package]
+name = "database"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+rusqlite.workspace = true
+uuid.workspace = true
+serde.workspace = true

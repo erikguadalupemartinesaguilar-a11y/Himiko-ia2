@@ -1,0 +1,13 @@
+[package]
+name = "coding-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+file-manager = { path = "../file-manager" }
+project-manager = { path = "../project-manager" }
+similar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

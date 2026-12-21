@@ -1,0 +1,42 @@
+[package]
+name = "himiko-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "himiko_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "himiko-server"
+path = "src/main.rs"
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+net = { path = "../net" }
+ai-providers = { path = "../ai-providers" }
+model-scanner = { path = "../model-scanner" }
+auto-ai = { path = "../auto-ai" }
+database = { path = "../database" }
+agent-manager = { path = "../agent-manager" }
+security = { path = "../security" }
+file-manager = { path = "../file-manager" }
+project-manager = { path = "../project-manager" }
+coding-agent = { path = "../coding-agent" }
+git-engine = { path = "../git-engine" }
+github-manager = { path = "../github-manager" }
+terminal = { path = "../terminal" }
+apk-builder = { path = "../apk-builder" }
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "terminal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

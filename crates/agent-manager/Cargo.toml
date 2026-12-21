@@ -1,0 +1,12 @@
+[package]
+name = "agent-manager"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+rusqlite.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

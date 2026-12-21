@@ -1,0 +1,9 @@
+[package]
+name = "ai-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+serde.workspace = true
+serde_json.workspace = true

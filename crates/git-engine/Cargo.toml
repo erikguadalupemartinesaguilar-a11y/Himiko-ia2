@@ -1,0 +1,16 @@
+[package]
+name = "git-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+himiko-core = { path = "../himiko-core" }
+# `https` es imprescindible: sin él libgit2 no tiene TLS y clone/push/pull contra GitHub fallan.
+git2 = { version = "0.19", default-features = false, features = ["https"] }
+
+# Android no trae OpenSSL para el NDK: se compila OpenSSL incluido (unifica la feature con git2).
+[target.'cfg(target_os = "android")'.dependencies]
+openssl-sys = { version = "0.9", features = ["vendored"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "model-scanner"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ai-providers = { path = "../ai-providers" }
+himiko-core = { path = "../himiko-core" }
+serde.workspace = true

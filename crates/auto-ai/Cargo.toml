@@ -1,0 +1,10 @@
+[package]
+name = "auto-ai"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+model-scanner = { path = "../model-scanner" }
+
+[dev-dependencies]
+ai-providers = { path = "../ai-providers" }

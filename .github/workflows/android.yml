@@ -1,0 +1,268 @@
+name: Android APK
+
+# Genera el APK de depuración (sin secretos). El APK firmado de producción es opcional y solo se
+# compila al lanzar el workflow a mano con "release = true".
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Compilar además el APK de producción firmado (requiere los 4 Secrets de firma)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # bash -e -o pipefail: un fallo dentro de un `| tee` también corta el paso
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # La plantilla de Tauri 2.13 genera: Gradle 9.9.2, AGP 9.5.2, Kotlin 2.2.10, compileSdk/targetSdk 37, minSdk 24.
+      # AGP 9 exige JDK 17 o superior; se usa 21. Si `tauri android init` cambia de plantilla, el paso
+      # "Comprobar versiones de la plantilla" falla de forma explícita.
+      JAVA_VERSION: "21"
+      NDK_VERSION: "29.0.13846066"
+      ANDROID_PLATFORM: "android-37"
+      ANDROID_API: "24"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Comprobar que el repositorio contiene todo lo necesario
+        run: |
+          missing=0
+          for f in package.json pnpm-lock.yaml Cargo.toml Cargo.lock src-tauri/Cargo.toml src-tauri/Cargo.lock \
+                   src-tauri/tauri.conf.json src-tauri/capabilities/default.json src-tauri/icons/icon.png \
+                   src-tauri/icons/32x32.png src-tauri/icons/128x128.png src-tauri/icons/128x128@2x.png \
+                   src-tauri/icons/icon.icns src-tauri/icons/icon.ico src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png \
+                   next.config.mjs scripts/patch_android_manifest.py scripts/patch_android_bridge.py scripts/android/HimikoVoiceBridge.kt; do
+            [ -e "$f" ] || { echo "::error::Falta en el repositorio: $f"; missing=1; }
+          done
+          [ "$missing" = 0 ] || { echo "::error::Sube esos archivos a GitHub (revisa .gitignore) y vuelve a lanzar el workflow."; exit 1; }
+          mkdir -p logs
+
+      - uses: pnpm/action-setup@v4 # versión tomada de "packageManager" en package.json
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "${{ env.JAVA_VERSION }}" }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-linux-android }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            src-tauri -> target
+      - uses: android-actions/setup-android@v4.0.4 # instala cmdline-tools y acepta las licencias
+
+      - name: Dependencias del sistema (OpenSSL del anfitrión y herramientas de compilación)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config perl make
+
+      - name: Instalar SDK de Android y NDK
+        run: |
+          set -x
+          sdkmanager --install "platform-tools" "platforms;${ANDROID_PLATFORM}" "ndk;${NDK_VERSION}" 2>&1 | tee logs/sdkmanager.log \
+            || { echo "::error::sdkmanager falló. Plataformas disponibles:"; sdkmanager --list 2>/dev/null | grep -E 'platforms;|ndk;' | head -40; exit 1; }
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -f "$NDK/source.properties" ] || { echo "::error::NDK $NDK_VERSION no quedó instalado en $NDK"; ls "$ANDROID_HOME/ndk" || true; exit 1; }
+          [ -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM" ] || { echo "::error::Falta platforms/$ANDROID_PLATFORM"; ls "$ANDROID_HOME/platforms"; exit 1; }
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "NDK_HOME=$NDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+            echo "ANDROID_NDK_ROOT=$NDK"
+            # Compilador cruzado para las dependencias con código C (SQLite, libgit2, OpenSSL, ring).
+            echo "CC_aarch64_linux_android=$TC/aarch64-linux-android${ANDROID_API}-clang"
+            echo "CXX_aarch64_linux_android=$TC/aarch64-linux-android${ANDROID_API}-clang++"
+            echo "AR_aarch64_linux_android=$TC/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android${ANDROID_API}-clang"
+          } >> "$GITHUB_ENV"
+          echo "$TC" >> "$GITHUB_PATH"
+
+      - name: Resumen de versiones
+        run: |
+          {
+            echo "### Entorno"
+            echo '```'
+            java -version 2>&1 | head -1
+            node --version; pnpm --version
+            rustc --version; cargo --version; rustc --print target-list | grep -c android | xargs echo "targets android conocidos:"
+            echo "NDK: $(grep Pkg.Revision "$NDK_HOME/source.properties")"
+            "$CC_aarch64_linux_android" --version | head -1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          rustup target list --installed | grep -q aarch64-linux-android || { echo "::error::Falta el target aarch64-linux-android"; exit 1; }
+
+      - name: Instalar dependencias de la interfaz
+        run: pnpm install --frozen-lockfile 2>&1 | tee logs/pnpm-install.log
+
+      - name: Pruebas del núcleo Rust (anfitrión)
+        id: tests
+        run: cargo test --workspace --locked 2>&1 | tee logs/cargo-test.log
+
+      - name: Compilar el núcleo Rust para Android ARM64 (diagnóstico de dependencias nativas)
+        id: canary
+        run: |
+          # Compila solo el servidor (SQLite, libgit2+OpenSSL, reqwest/ring, Keystore JNI) para aarch64-linux-android.
+          # Si falla aquí, el problema es una dependencia nativa y no Gradle/Tauri.
+          cargo build -p himiko-server --lib --target aarch64-linux-android --locked 2>&1 | tee logs/cargo-android-canary.log
+
+      - name: Generar proyecto Android (tauri android init)
+        id: init
+        run: pnpm tauri android init --ci 2>&1 | tee logs/tauri-android-init.log
+
+      - name: Comprobar versiones de la plantilla Android
+        id: template
+        run: |
+          G=src-tauri/gen/android
+          echo "Gradle: $(grep distributionUrl $G/gradle/wrapper/gradle-wrapper.properties | sed 's/.*gradle-//; s/-bin.zip//')"
+          echo "AGP:    $(grep -o 'com.android.tools.build:gradle:[0-9.]*' $G/build.gradle.kts | head -1)"
+          CS=$(grep -oE 'compileSdk = [0-9]+' $G/app/build.gradle.kts | grep -oE '[0-9]+')
+          WANT="${ANDROID_PLATFORM#android-}"; WANT="${WANT%.0}"
+          echo "compileSdk: $CS (instalado: $ANDROID_PLATFORM)"
+          if [ "$CS" != "$WANT" ]; then
+            echo "::error::La plantilla usa compileSdk $CS pero el workflow instala $ANDROID_PLATFORM. Cambia ANDROID_PLATFORM a android-$CS."
+            exit 1
+          fi
+          {
+            echo "### Plantilla Android generada"
+            echo "- Gradle: $(grep distributionUrl $G/gradle/wrapper/gradle-wrapper.properties | sed 's/.*gradle-//; s/-bin.zip//')"
+            echo "- AGP: $(grep -o 'com.android.tools.build:gradle:[0-9.]*' $G/build.gradle.kts | head -1 | cut -d: -f3)"
+            echo "- compileSdk: $CS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Permitir tráfico local al núcleo embebido (solo 127.0.0.1)
+        run: python3 scripts/patch_android_manifest.py
+
+      - name: Inyectar puente nativo de voz y botón Atrás (Kotlin)
+        run: python3 scripts/patch_android_bridge.py
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar APK de depuración (ARM64)
+        id: build
+        run: pnpm tauri android build --apk --debug --target aarch64 --ci 2>&1 | tee logs/tauri-android-build-debug.log
+
+      - name: Verificar el APK de depuración
+        id: verify
+        run: |
+          APK=$(find src-tauri/gen/android -path '*/outputs/apk/*' -name '*debug*.apk' | head -n1)
+          [ -n "$APK" ] && [ -s "$APK" ] || { echo "::error::Gradle terminó pero no hay APK de depuración. Archivos .apk encontrados:"; find src-tauri/gen/android -name '*.apk'; exit 1; }
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)
+          unzip -tq "$APK"
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libhimiko_app_lib.so' \
+            || { echo "::error::El APK no contiene libhimiko_app_lib.so (núcleo Rust). Contenido nativo:"; unzip -l "$APK" | grep '\.so' || true; exit 1; }
+          # Solo ARM64: ninguna otra ABI debe colarse en el paquete.
+          if unzip -l "$APK" | grep -E 'lib/[^/]+/[^/]+\.so' | grep -qv 'lib/arm64-v8a/'; then
+            echo "::error::El APK contiene bibliotecas nativas de otra ABI distinta de arm64-v8a:"; unzip -l "$APK" | grep '\.so'; exit 1
+          fi
+          unzip -l "$APK" | grep -q 'classes.dex' || { echo "::error::El APK no contiene classes.dex"; exit 1; }
+          "${BT}aapt2" dump badging "$APK" | tee logs/badging.txt | grep -E "^package:|sdkVersion|native-code" 
+          grep -q "name='app.himiko.aihub'" logs/badging.txt || { echo "::error::El identificador del paquete no es app.himiko.aihub"; exit 1; }
+          "${BT}apksigner" verify --verbose "$APK" | tee logs/apksigner-debug.txt | head -5
+          mkdir -p dist && cp "$APK" dist/himiko-ai-hub-debug.apk
+          {
+            echo "### APK de depuración"
+            echo "- Tamaño: $(du -h dist/himiko-ai-hub-debug.apk | cut -f1)"
+            echo "- SHA-256: \`$(sha256sum dist/himiko-ai-hub-debug.apk | cut -d' ' -f1)\`"
+            echo "- Este APK **no se ha probado en un dispositivo**: instálalo y revisa docs/LIMITACIONES.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar APK de depuración como artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: himiko-ai-hub-debug-apk
+          path: dist/himiko-ai-hub-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # La compilación NO recibe secretos: los scripts de build de las dependencias (Cargo, Gradle, npm)
+      # no deben poder leer el keystore. Los secretos solo existen en el paso de firma.
+      - name: Compilar APK de producción sin firmar (solo si se pidió)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+        run: |
+          pnpm tauri android build --apk --target aarch64 --ci 2>&1 | tee logs/tauri-android-build-release.log
+          UNSIGNED=$(find src-tauri/gen/android -path '*/outputs/apk/*' -name '*release-unsigned.apk' | head -n1)
+          [ -n "$UNSIGNED" ] || { echo "::error::No se generó el APK de producción sin firmar"; find src-tauri/gen/android -name '*.apk'; exit 1; }
+          echo "UNSIGNED_APK=$UNSIGNED" >> "$GITHUB_ENV"
+
+      - name: Alinear y firmar APK de producción (solo si se pidió)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!v}" ] || { echo "::error::Falta el Secret $v (Settings → Secrets and variables → Actions). Ver docs/APK_PRODUCCION.md"; exit 1; }
+          done
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)
+          mkdir -p dist
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/aligned.apk"' EXIT
+          "${BT}zipalign" -f -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
+          "${BT}apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out dist/himiko-ai-hub-release.apk "$RUNNER_TEMP/aligned.apk"
+          "${BT}apksigner" verify --verbose dist/himiko-ai-hub-release.apk | head -5
+
+      - name: Publicar APK de producción como artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: himiko-ai-hub-release-apk
+          path: dist/himiko-ai-hub-release.apk
+          if-no-files-found: error
+
+      - name: Diagnóstico del fallo
+        if: failure()
+        env:
+          S_TESTS: ${{ steps.tests.outcome }}
+          S_CANARY: ${{ steps.canary.outcome }}
+          S_INIT: ${{ steps.init.outcome }}
+          S_TEMPLATE: ${{ steps.template.outcome }}
+          S_BUILD: ${{ steps.build.outcome }}
+          S_VERIFY: ${{ steps.verify.outcome }}
+        run: |
+          {
+            echo "## ❌ El workflow falló"
+            echo "| Etapa | Resultado | Si falla, mirar |"
+            echo "|---|---|---|"
+            echo "| Pruebas Rust | $S_TESTS | logs/cargo-test.log |"
+            echo "| Rust → Android ARM64 (SQLite, libgit2, OpenSSL, ring) | $S_CANARY | logs/cargo-android-canary.log: error de C/OpenSSL = NDK o variables CC_*/ANDROID_NDK_HOME |"
+            echo "| tauri android init | $S_INIT | logs/tauri-android-init.log |"
+            echo "| Versiones de la plantilla | $S_TEMPLATE | compileSdk distinto del SDK instalado |"
+            echo "| Gradle / tauri android build | $S_BUILD | logs/tauri-android-build-debug.log y reports de Gradle |"
+            echo "| Verificación del APK | $S_VERIFY | contenido del APK |"
+            echo
+            echo "Descarga el artifact **himiko-diagnostico** con todos los registros."
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in logs/*.log; do
+            [ -s "$f" ] && { echo "::group::Últimas líneas de $f"; tail -n 60 "$f"; echo "::endgroup::"; }
+          done
+          grep -h -m5 -E "^error|error:|FAILED|What went wrong" logs/*.log | head -20 | while read -r l; do echo "::error::$l"; done || true
+
+      - name: Subir registros de diagnóstico
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: himiko-diagnostico
+          path: |
+            logs/
+            src-tauri/gen/android/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7

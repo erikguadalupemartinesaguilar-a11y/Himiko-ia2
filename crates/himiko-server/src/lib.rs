@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 mod agents;
+mod opencode_local;
 mod projects;
 mod remote;
 
@@ -91,6 +92,16 @@ pub fn proto_name(p: Protocol) -> &'static str {
 }
 
 pub(crate) fn spec_for(st: &St, id: &str) -> himiko_core::Result<ProviderSpec> {
+    if id == opencode_local::PROVIDER_ID {
+        let base_url = opencode_local::base_url(st)?;
+        return Ok(ProviderSpec {
+            id: id.into(),
+            name: "OpenCode local".into(),
+            base_url,
+            protocol: Protocol::OpenAiCompat,
+            key_required: false,
+        });
+    }
     if let Some(s) = ai_providers::catalog().into_iter().find(|s| s.id == id) {
         return Ok(s);
     }
@@ -140,6 +151,92 @@ pub(crate) fn key_for(
 
 pub(crate) fn agent_key(provider: &str, model: &str) -> String {
     format!("{provider}/{model}")
+}
+
+fn custom_spec(c: database::CustomProvider) -> ProviderSpec {
+    let protocol = match c.protocol.as_str() {
+        "anthropic" => Protocol::Anthropic,
+        "gemini" => Protocol::Gemini,
+        _ => Protocol::OpenAiCompat,
+    };
+    ProviderSpec {
+        id: c.id,
+        name: c.name,
+        base_url: c.base_url,
+        protocol,
+        key_required: true,
+    }
+}
+
+/// Todos los proveedores conocidos: catálogo integrado + proveedores propios del usuario.
+pub(crate) fn all_specs(db: &Database) -> himiko_core::Result<Vec<ProviderSpec>> {
+    let mut v = ai_providers::catalog();
+    v.push(ProviderSpec {
+        id: opencode_local::PROVIDER_ID.into(),
+        name: "OpenCode local".into(),
+        base_url: db
+            .get_setting("opencode_local_url")?
+            .unwrap_or_else(|| "http://127.0.0.1:28894".into()),
+        protocol: Protocol::OpenAiCompat,
+        key_required: false,
+    });
+    for c in db.list_custom_providers()? {
+        v.push(custom_spec(c));
+    }
+    Ok(v)
+}
+
+/// Proveedores utilizables con la configuración actual (clave activa o que no necesita clave).
+fn configured_specs(st: &St) -> Vec<ProviderSpec> {
+    let db = st.db.lock().unwrap();
+    let keys = db.list_keys().unwrap_or_default();
+    all_specs(&db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.key_required || keys.iter().any(|k| k.provider_id == s.id && k.active))
+        .collect()
+}
+
+/// Clasificación de acceso honesta: local (sin coste de API), gratuito confirmado por el
+/// proveedor, prueba, pago o desconocido. Nunca se supone gratis por el nombre del modelo.
+pub(crate) fn access_kind(m: &database::ModelRow, spec: Option<&ProviderSpec>) -> &'static str {
+    if spec.map(|s| s.is_local()).unwrap_or(false) {
+        return "local";
+    }
+    match m.price_kind.as_str() {
+        "free" | "free_limited" => "free",
+        "free_trial" => "free_trial",
+        "paid" => "paid",
+        _ if m.is_free == Some(true) => "free",
+        _ if m.is_free == Some(false) => "paid",
+        _ => "unknown",
+    }
+}
+
+/// OpenCode publica su catálogo general, pero bloquea modelos del nivel gratuito a clientes
+/// externos. Se conservan para consulta y se excluyen de chat y AUTO.
+fn opencode_free_external_blocked(spec: &ProviderSpec, model: &str, free: Option<bool>) -> bool {
+    let base = spec.base_url.to_ascii_lowercase();
+    let open_code = base.contains("://opencode.ai/") || base == "https://opencode.ai";
+    open_code && (free == Some(true) || model.to_ascii_lowercase().ends_with("-free"))
+}
+
+fn externally_routable(spec: &ProviderSpec, model: &str, free: Option<bool>) -> bool {
+    !opencode_free_external_blocked(spec, model, free)
+}
+
+pub(crate) fn error_reason(e: &HimikoError) -> String {
+    match e {
+        HimikoError::Http { status, body } => {
+            let b = body.trim();
+            if b.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {}", b.chars().take(160).collect::<String>())
+            }
+        }
+        other => other.to_string(),
+    }
 }
 
 fn hdr<'a>(headers: &'a [(String, String)], names: &[&str]) -> Option<&'a str> {
@@ -310,6 +407,36 @@ pub(crate) async fn complete(
     msgs: &[ChatMessage],
 ) -> himiko_core::Result<(String, u32)> {
     let spec = spec_for(st, provider)?;
+    let free = st
+        .db
+        .lock()
+        .unwrap()
+        .list_models(Some(provider))?
+        .into_iter()
+        .find(|m| m.name == model)
+        .and_then(|m| m.is_free);
+    if opencode_free_external_blocked(&spec, model, free) {
+        return Err(HimikoError::Security(
+            "OpenCode bloquea sus modelos gratuitos para clientes externos (HTTP 403); elige un proveedor compatible o usa OpenCode directamente.".into(),
+        ));
+    }
+    if provider == opencode_local::PROVIDER_ID {
+        let started = Instant::now();
+        let cancel = CancellationToken::new();
+        let text = opencode_local::generate(
+            st,
+            model,
+            &uuid::Uuid::new_v4().to_string(),
+            msgs,
+            &cancel,
+            |_| true,
+        )
+        .await?;
+        return Ok((
+            text,
+            started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        ));
+    }
     let (key, key_id) = key_for(st, &spec)?;
     let req = ai_providers::build_chat_request(&spec, &key, model, msgs, false);
     let t = Instant::now();
@@ -370,6 +497,7 @@ async fn providers(State(st): State<St>) -> ApiResult {
         .into_iter()
         .map(|p| json!({"id":p.id,"name":p.name,"base_url":p.base_url,"protocol":proto_name(p.protocol),"key_required":p.key_required,"custom":false}))
         .collect();
+    out.push(json!({"id":opencode_local::PROVIDER_ID,"name":"OpenCode local (API de servidor)","base_url":opencode_local::base_url(&st)?,"protocol":"opencode-server-v2","key_required":false,"custom":false,"keys":0,"active_keys":0}));
     for c in st.db.lock().unwrap().list_custom_providers()? {
         out.push(json!({"id":c.id,"name":c.name,"base_url":c.base_url,"protocol":c.protocol,"key_required":true,"custom":true}));
     }
@@ -495,10 +623,11 @@ async fn check_key(State(st): State<St>, Path(id): Path<String>) -> ApiResult {
 struct ScanBody {
     provider: String,
 }
-async fn scan_models(State(st): State<St>, Json(b): Json<ScanBody>) -> ApiResult {
-    let spec = spec_for(&st, &b.provider)?;
-    let (key, key_id) = key_for(&st, &spec)?;
-    let r = match net::send(&st.http, &ai_providers::build_models_request(&spec, &key)).await {
+
+/// Consulta real del catálogo oficial del proveedor y lo guarda en el catálogo unificado.
+pub(crate) async fn scan_provider(st: &St, spec: &ProviderSpec) -> himiko_core::Result<usize> {
+    let (key, key_id) = key_for(st, spec)?;
+    let r = match net::send(&st.http, &ai_providers::build_models_request(spec, &key)).await {
         Ok(r) => r,
         Err(e) => {
             let _ = st.db.lock().unwrap().record_provider_error(
@@ -506,10 +635,10 @@ async fn scan_models(State(st): State<St>, Json(b): Json<ScanBody>) -> ApiResult
                 None,
                 &format!("no se pudo consultar el catálogo: {e}"),
             );
-            return Err(e.into());
+            return Err(e);
         }
     };
-    record_quota(&st, &spec.id, r.status, &r.headers);
+    record_quota(st, &spec.id, r.status, &r.headers);
     if !(200..300).contains(&r.status) {
         if r.status == 401 || r.status == 403 {
             if let Some(id) = key_id {
@@ -525,7 +654,7 @@ async fn scan_models(State(st): State<St>, Json(b): Json<ScanBody>) -> ApiResult
             Some(r.status),
             &format!("el catálogo de modelos respondió HTTP {}", r.status),
         );
-        return Err(e.into());
+        return Err(e);
     }
     let models = ai_providers::parse_models(spec.protocol, &r.body)?;
     let n = models.len();
@@ -533,12 +662,29 @@ async fn scan_models(State(st): State<St>, Json(b): Json<ScanBody>) -> ApiResult
     db.ensure_provider(&spec.id, &spec.name, &spec.base_url)?;
     db.reset_provider_availability(&spec.id)?;
     for m in models {
+        let (is_free, price_kind, pricing_basis, limits_note) = if spec.id == "nvidia"
+            && m.id == "nvidia/nemotron-3.5-lightning-30b-a3b"
+        {
+            (
+                    Some(true),
+                    "free_limited".to_string(),
+                    Some("endpoint gratuito de desarrollo publicado por NVIDIA NIM; sujeto a límites y términos de prueba".into()),
+                    Some("Endpoint gratuito de desarrollo; disponibilidad y cuotas dependen de NVIDIA.".into()),
+                )
+        } else {
+            (
+                m.is_free,
+                m.price_kind.as_str().to_string(),
+                m.pricing_basis,
+                m.limits_note,
+            )
+        };
         let meta = database::ModelMeta {
-            is_free: m.is_free,
+            is_free,
             context_length: m.context_length,
-            price_kind: m.price_kind.as_str().to_string(),
-            pricing_basis: m.pricing_basis,
-            limits_note: m.limits_note,
+            price_kind,
+            pricing_basis,
+            limits_note,
             requires_subscription: m.requires_subscription,
             source: Some(format!("catálogo de {}", spec.name)),
         };
@@ -547,7 +693,95 @@ async fn scan_models(State(st): State<St>, Json(b): Json<ScanBody>) -> ApiResult
     drop(db);
     // Un catálogo leído correctamente demuestra que la clave y el proveedor responden.
     let _ = st.agents.clear_provider_status(&spec.id);
+    Ok(n)
+}
+
+async fn scan_models(State(st): State<St>, Json(b): Json<ScanBody>) -> ApiResult {
+    let spec = spec_for(&st, &b.provider)?;
+    let n = scan_provider(&st, &spec).await?;
     Ok(Json(json!({"count":n})))
+}
+
+/// Descubre modelos de los proveedores configurados que todavía no tienen catálogo.
+/// Devuelve los errores reales de cada proveedor que no respondió.
+async fn discover_missing(st: &St) -> Vec<String> {
+    let mut errors = vec![];
+    for spec in configured_specs(st) {
+        let has_models = {
+            let db = st.db.lock().unwrap();
+            db.list_models(Some(&spec.id))
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        };
+        if has_models {
+            continue;
+        }
+        if spec.id == opencode_local::PROVIDER_ID {
+            if let Err(e) = opencode_local::models(State(st.clone())).await {
+                errors.push(format!("{}: {}", spec.name, error_reason(&e.0)));
+            }
+            continue;
+        }
+        if let Err(e) = scan_provider(st, &spec).await {
+            errors.push(format!("{}: {}", spec.name, error_reason(&e)));
+        }
+    }
+    errors
+}
+
+async fn discover_models(State(st): State<St>) -> ApiResult {
+    let errors = discover_missing(&st).await;
+    let count = st.db.lock().unwrap().list_models(None)?.len();
+    Ok(Json(json!({"models": count, "errors": errors})))
+}
+
+#[derive(Deserialize)]
+struct AddModelBody {
+    provider: String,
+    model: String,
+}
+/// Añade (si falta) un modelo al catálogo y lo verifica con una petición real al proveedor.
+async fn add_model(State(st): State<St>, Json(b): Json<AddModelBody>) -> ApiResult {
+    let model = b.model.trim().to_string();
+    if model.is_empty() {
+        return Err(bad("el identificador del modelo está vacío"));
+    }
+    let spec = spec_for(&st, &b.provider)?;
+    key_for(&st, &spec)?;
+    {
+        let db = st.db.lock().unwrap();
+        db.ensure_provider(&spec.id, &spec.name, &spec.base_url)?;
+        db.ensure_model(&spec.id, &model)?;
+    }
+    let msgs = [ChatMessage {
+        role: "user".into(),
+        content: "Responde solo: ok".into(),
+    }];
+    let key = agent_key(&spec.id, &model);
+    match complete(&st, &spec.id, &model, &msgs).await {
+        Ok((_, ms)) => {
+            st.db
+                .lock()
+                .unwrap()
+                .set_model_availability(&spec.id, &model, true, Some(ms), None)?;
+            let _ = st.agents.clear_status(&key);
+            Ok(Json(json!({
+                "provider": spec.id, "model": model, "available": true, "verified": true, "latency_ms": ms
+            })))
+        }
+        Err(e) => {
+            let reason = error_reason(&e);
+            st.db.lock().unwrap().set_model_availability(
+                &spec.id,
+                &model,
+                false,
+                None,
+                Some(&reason),
+            )?;
+            note_failure(&st, &spec.id, &model, &e);
+            Err(ApiError(e))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -555,9 +789,13 @@ struct ModelsQuery {
     provider: Option<String>,
 }
 async fn list_models(State(st): State<St>, Query(q): Query<ModelsQuery>) -> ApiResult {
-    let (rows, keys) = {
+    let (rows, keys, specs) = {
         let db = st.db.lock().unwrap();
-        (db.list_models(q.provider.as_deref())?, db.list_keys()?)
+        (
+            db.list_models(q.provider.as_deref())?,
+            db.list_keys()?,
+            all_specs(&db)?,
+        )
     };
     let out: Vec<Value> = rows
         .into_iter()
@@ -570,10 +808,19 @@ async fn list_models(State(st): State<St>, Query(q): Query<ModelsQuery>) -> ApiR
                 agent_manager::AgentState::Limited => "limited",
                 agent_manager::AgentState::Blocked => "blocked",
             }).unwrap_or("available");
+            let spec = specs.iter().find(|s| s.id == m.provider_id);
+            let local = spec.map(|s| s.is_local()).unwrap_or(false);
+            let externally_routable = spec
+                .map(|s| externally_routable(s, &m.name, m.is_free))
+                .unwrap_or(true);
             // Utilizable = verificado, agente libre y proveedor listo (clave activa o sin clave necesaria).
             let has_key = keys.iter().any(|k| k.provider_id == m.provider_id && k.active)
-                || ai_providers::catalog().iter().any(|s| s.id == m.provider_id && !s.key_required);
-            let usable = m.available == Some(true) && state == "available" && has_key;
+                || spec.map(|s| !s.key_required).unwrap_or(false);
+            let usable = m.available == Some(true)
+                && state == "available"
+                && has_key
+                && externally_routable;
+            let selectable = m.available != Some(false) && state != "blocked" && externally_routable;
             json!({
                 "id":m.id,"provider":m.provider_id,"name":m.name,"is_free":m.is_free,
                 "available":m.available,"favorite":m.favorite,"latency_ms":m.latency_ms,
@@ -581,7 +828,12 @@ async fn list_models(State(st): State<St>, Query(q): Query<ModelsQuery>) -> ApiR
                 "price_kind":m.price_kind,"pricing_basis":m.pricing_basis,
                 "limits_note":m.limits_note,"requires_subscription":m.requires_subscription,
                 "source":m.source,"agent_state":state,"agent_reason":agent.as_ref().and_then(|a| a.reason.clone()),
-                "usable":usable
+                "usable":usable,"selectable":selectable,
+                "access_kind":access_kind(&m, spec),"local":local,
+                "externally_routable":externally_routable,
+                "routing_note":if externally_routable { None } else { Some("OpenCode solo permite inferencia de modelos gratuitos desde su propio cliente; HIMIKO conserva este registro como referencia." )},
+                "protocol":spec.map(|s| proto_name(s.protocol)).unwrap_or(""),
+                "last_checked_at":m.last_checked_at,"last_error":m.last_error
             })
         })
         .collect();
@@ -607,26 +859,25 @@ async fn check_model(State(st): State<St>, Json(b): Json<CheckModelBody>) -> Api
         content: "Responde solo: ok".into(),
     }];
     let res = complete(&st, &b.provider, &b.model, &msgs).await;
-    let (ok, ms, err) = match res {
-        Ok((_, ms)) => (true, Some(ms), None),
+    let (ok, ms, err, reason) = match res {
+        Ok((_, ms)) => (true, Some(ms), None, None),
         Err(e) => {
             note_failure(&st, &b.provider, &b.model, &e);
-            (
-                false,
-                None,
-                Some(ApiError(e).into_response().status().as_u16()),
-            )
+            (false, None, Some(error_status(&e)), Some(error_reason(&e)))
         }
     };
-    st.db
-        .lock()
-        .unwrap()
-        .set_model_availability(&b.provider, &b.model, ok, ms)?;
+    st.db.lock().unwrap().set_model_availability(
+        &b.provider,
+        &b.model,
+        ok,
+        ms,
+        reason.as_deref(),
+    )?;
     if ok {
         let _ = st.agents.clear_status(&agent_key(&b.provider, &b.model));
     }
     Ok(Json(
-        json!({"available":ok,"latency_ms":ms,"error_status":err}),
+        json!({"available":ok,"latency_ms":ms,"error_status":err,"error":reason}),
     ))
 }
 
@@ -644,17 +895,19 @@ pub(crate) fn parse_mode(s: &str) -> auto_ai::Mode {
     }
 }
 
-/// Modelos candidatos: solo de proveedores con clave activa (o que no la necesitan),
-/// verificados como disponibles (`available = true`) y con el agente libre ahora mismo.
+/// Modelos candidatos del catálogo unificado: proveedores con clave activa (o que no la
+/// necesitan), no marcados como no disponibles y con el agente libre ahora mismo.
+/// Incluye modelos aún sin verificar para que AUTO AI pueda probarlos de verdad.
 pub(crate) fn candidates(st: &St) -> himiko_core::Result<Vec<auto_ai::Candidate>> {
     let db = st.db.lock().unwrap();
     let keys = db.list_keys()?;
+    let specs = all_specs(&db)?;
     let mut out = vec![];
     for m in db.list_models(None)? {
-        if m.available != Some(true) {
+        if m.available == Some(false) {
             continue;
         }
-        let spec = spec_for_locked(&db, &m.provider_id);
+        let spec = specs.iter().find(|s| s.id == m.provider_id);
         let usable = keys
             .iter()
             .any(|k| k.provider_id == m.provider_id && k.active)
@@ -667,11 +920,16 @@ pub(crate) fn candidates(st: &St) -> himiko_core::Result<Vec<auto_ai::Candidate>
             Ok(v) if v.state == agent_manager::AgentState::Available => {}
             _ => continue,
         }
+        let local = spec.map(|s| s.is_local()).unwrap_or(false);
+        if spec.is_some_and(|s| !externally_routable(s, &m.name, m.is_free)) {
+            continue;
+        }
         let capabilities = model_scanner::infer_capabilities(&m.name);
         out.push(auto_ai::Candidate {
             model: model_scanner::ScannedModel {
                 provider: m.provider_id,
                 info: ai_providers::ModelInfo {
+                    // Lo local no se factura por API; el router conserva el dato original.
                     is_free: m.is_free,
                     context_length: m.context_length,
                     ..ai_providers::ModelInfo::unknown(&m.name)
@@ -681,32 +939,10 @@ pub(crate) fn candidates(st: &St) -> himiko_core::Result<Vec<auto_ai::Candidate>
                 capabilities,
             },
             latency_ms: m.latency_ms,
+            local,
         });
     }
     Ok(out)
-}
-
-fn spec_for_locked(db: &Database, id: &str) -> Option<ProviderSpec> {
-    ai_providers::catalog()
-        .into_iter()
-        .find(|s| s.id == id)
-        .or_else(|| {
-            db.list_custom_providers()
-                .ok()?
-                .into_iter()
-                .find(|c| c.id == id)
-                .map(|c| ProviderSpec {
-                    id: c.id,
-                    name: c.name,
-                    base_url: c.base_url,
-                    key_required: true,
-                    protocol: match c.protocol.as_str() {
-                        "anthropic" => Protocol::Anthropic,
-                        "gemini" => Protocol::Gemini,
-                        _ => Protocol::OpenAiCompat,
-                    },
-                })
-        })
 }
 
 #[derive(Deserialize)]
@@ -714,6 +950,8 @@ struct RankBody {
     mode: Option<String>,
     allow_paid: Option<bool>,
 }
+
+/// Ranking sin sondear (solo catálogo y filtros de precio/modo).
 async fn auto_rank(State(st): State<St>, Json(b): Json<RankBody>) -> ApiResult {
     let c = candidates(&st)?;
     let ranked = auto_ai::rank(
@@ -736,6 +974,132 @@ async fn auto_rank(State(st): State<St>, Json(b): Json<RankBody>) -> ApiResult {
         })
         .collect();
     Ok(Json(json!(rows)))
+}
+
+/// Selección automática REAL: descubre catálogos pendientes, ordena candidatos por modo y
+/// política de pago, envía una petición de prueba a cada uno hasta encontrar uno que responda,
+/// guarda el elegido y devuelve hasta 3 destinos (el verificado y respaldos ordenados).
+pub(crate) async fn auto_targets(
+    st: &St,
+    mode: auto_ai::Mode,
+    allow_paid: bool,
+    purpose: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let _scan_errors = discover_missing(st).await;
+    let cands = candidates(st).map_err(|e| e.to_string())?;
+    let configured = configured_specs(st);
+    let ranked = auto_ai::rank(&cands, mode, allow_paid);
+    if ranked.is_empty() {
+        let msg = if configured.is_empty() {
+            "AUTO AI no encontró modelos utilizables: no hay proveedores configurados. Añade una clave en Conexiones o inicia Ollama local.".to_string()
+        } else if cands.is_empty() {
+            "AUTO AI no encontró modelos utilizables: los proveedores configurados no devolvieron modelos. Revisa claves/conexión y vuelve a escanear.".to_string()
+        } else if cands.iter().any(|c| c.model.info.is_free != Some(true)) && !allow_paid {
+            "AUTO AI no encontró modelos gratuitos o locales utilizables: solo hay modelos de pago o de precio desconocido. Autoriza explícitamente los modelos de pago para usarlos.".to_string()
+        } else if matches!(mode, auto_ai::Mode::FreeOnly) {
+            "AUTO AI no encontró modelos utilizables en modo FREE ONLY: ninguno tiene precio gratuito confirmado por el proveedor.".to_string()
+        } else {
+            "AUTO AI no encontró modelos utilizables que cumplan el modo solicitado.".to_string()
+        };
+        return Err(msg);
+    }
+    let mut tried_errors: Vec<String> = vec![];
+    let mut chosen: Option<(usize, (String, String))> = None;
+    let limit = ranked.len().min(6);
+    for (idx, c) in ranked.iter().enumerate().take(limit) {
+        let prov = c.model.provider.clone();
+        let model = c.model.info.id.clone();
+        let key = agent_key(&prov, &model);
+        let owner = format!("auto-select-{}", uuid::Uuid::new_v4());
+        if let Err(e) = st
+            .agents
+            .reserve(&key, "auto", &owner, &format!("{purpose}: {model}"))
+        {
+            tried_errors.push(format!("{prov}/{model}: {}", error_reason(&e)));
+            continue;
+        }
+        let msgs = [ChatMessage {
+            role: "user".into(),
+            content: "Responde solo: ok".into(),
+        }];
+        match complete(st, &prov, &model, &msgs).await {
+            Ok((_, ms)) => {
+                let _ = st.db.lock().unwrap().set_model_availability(
+                    &prov,
+                    &model,
+                    true,
+                    Some(ms),
+                    None,
+                );
+                let _ = st.agents.clear_status(&key);
+                let _ = st.agents.release(&key, Some(&owner), false);
+                let _ = st
+                    .db
+                    .lock()
+                    .unwrap()
+                    .set_setting("auto_selected", &format!("{prov}\u{0}{model}"));
+                chosen = Some((idx, (prov, model)));
+                break;
+            }
+            Err(e) => {
+                let reason = error_reason(&e);
+                let _ = st.db.lock().unwrap().set_model_availability(
+                    &prov,
+                    &model,
+                    false,
+                    None,
+                    Some(&reason),
+                );
+                note_failure(st, &prov, &model, &e);
+                let _ = st.agents.release(&key, Some(&owner), false);
+                tried_errors.push(format!("{prov}/{model}: {reason}"));
+            }
+        }
+    }
+    let Some((idx, first)) = chosen else {
+        return Err(format!(
+            "AUTO AI probó {} modelo(s) y ninguno respondió: {}",
+            tried_errors.len(),
+            tried_errors.join("; ")
+        ));
+    };
+    let mut targets = vec![first];
+    for c in ranked.iter().skip(idx + 1) {
+        if targets.len() >= 3 {
+            break;
+        }
+        targets.push((c.model.provider.clone(), c.model.info.id.clone()));
+    }
+    Ok(targets)
+}
+
+async fn auto_select_handler(State(st): State<St>, Json(b): Json<RankBody>) -> ApiResult {
+    let mode = parse_mode(b.mode.as_deref().unwrap_or("auto"));
+    let allow_paid = b.allow_paid.unwrap_or(false);
+    match auto_targets(&st, mode, allow_paid, "Selección automática").await {
+        Ok(targets) => {
+            let (provider, model) = targets[0].clone();
+            let fallbacks: Vec<Value> = targets
+                .iter()
+                .skip(1)
+                .map(|(p, m)| json!({"provider": p, "model": m}))
+                .collect();
+            Ok(Json(json!({
+                "selected": {"provider": provider, "model": model},
+                "tested": true, "fallbacks": fallbacks
+            })))
+        }
+        Err(msg) => Err(bad(&msg)),
+    }
+}
+
+async fn auto_selected(State(st): State<St>) -> ApiResult {
+    let saved = st.db.lock().unwrap().get_setting("auto_selected")?;
+    let selected = saved.and_then(|v| {
+        let (provider, model) = v.split_once('\u{0}')?;
+        Some(json!({"provider": provider, "model": model}))
+    });
+    Ok(Json(json!({"selected": selected})))
 }
 
 // ---------- chat ----------
@@ -799,22 +1163,12 @@ async fn chat(
         .collect();
 
     let targets: Vec<(String, String)> = if b.provider == "auto" {
-        let c = candidates(&st)?;
-        let r: Vec<_> = auto_ai::rank(
-            &c,
-            parse_mode(b.mode.as_deref().unwrap_or("auto")),
-            b.allow_paid.unwrap_or(false),
-        )
-        .into_iter()
-        .take(3)
-        .map(|c| (c.model.provider.clone(), c.model.info.id.clone()))
-        .collect();
-        if r.is_empty() {
-            return Err(bad(
-                "AUTO AI no encontró modelos usables: añade una clave y escanea modelos primero",
-            ));
+        let mode = parse_mode(b.mode.as_deref().unwrap_or("auto"));
+        let allow_paid = b.allow_paid.unwrap_or(false);
+        match auto_targets(&st, mode, allow_paid, &format!("Chat: {}", conv.title)).await {
+            Ok(t) => t,
+            Err(msg) => return Err(bad(&msg)),
         }
-        r
     } else {
         vec![(
             b.provider.clone(),
@@ -842,6 +1196,24 @@ async fn chat(
         let mut pending_switch: Option<(String, String)> = None;
         'targets: for (prov, model) in &targets {
             let key = agent_key(prov, model);
+            let model_free = st
+                .db
+                .lock()
+                .unwrap()
+                .list_models(Some(prov))
+                .ok()
+                .and_then(|models| models.into_iter().find(|m| m.name == *model))
+                .and_then(|m| m.is_free);
+            if spec_for(&st, prov)
+                .map(|s| opencode_free_external_blocked(&s, model, model_free))
+                .unwrap_or(false)
+            {
+                last_err =
+                    "OpenCode bloquea sus modelos gratuitos para clientes externos (HTTP 403)."
+                        .into();
+                pending_switch = Some((key, last_err.clone()));
+                continue 'targets;
+            }
             match st
                 .agents
                 .reserve(&key, "chat", &owner_id, &format!("Chat: {title}"))
@@ -860,9 +1232,6 @@ async fn chat(
             let mut provider_usage: Option<(u64, u64)> = None;
             let attempt: himiko_core::Result<()> = async {
                 let spec = spec_for(&st, prov)?;
-                let (key_secret, key_id) = key_for(&st, &spec)?;
-                let req =
-                    ai_providers::build_chat_request(&spec, &key_secret, model, &history, true);
                 if let Some((from_key, reason)) = pending_switch.take() {
                     let _ = tx.send(ev(
                         "switch",
@@ -870,6 +1239,17 @@ async fn chat(
                     ));
                 }
                 let _ = tx.send(ev("model", json!({"provider": prov, "model": model})));
+                if prov == opencode_local::PROVIDER_ID {
+                    let _ = opencode_local::generate(&st, model, &cid, &history, &token, |delta| {
+                        text.push_str(delta);
+                        tx.send(ev("delta", json!({"t": delta}))).is_ok()
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                let (key_secret, key_id) = key_for(&st, &spec)?;
+                let req =
+                    ai_providers::build_chat_request(&spec, &key_secret, model, &history, true);
                 let r = net::stream_lines_with_headers(
                     &st.http,
                     &req,
@@ -1405,6 +1785,9 @@ fn build_router(state: St, token: Option<String>) -> Router {
         .route("/api/health", get(health))
         .route("/api/stats", get(stats))
         .route("/api/providers", get(providers))
+        .route("/api/opencode-local/status", get(opencode_local::status))
+        .route("/api/opencode-local/connect", post(opencode_local::connect))
+        .route("/api/opencode-local/models", post(opencode_local::models))
         .route("/api/providers/custom", post(add_custom))
         .route("/api/providers/custom/:id", delete(del_custom))
         .route("/api/keys", get(list_keys).post(add_key))
@@ -1412,9 +1795,13 @@ fn build_router(state: St, token: Option<String>) -> Router {
         .route("/api/keys/:id/check", post(check_key))
         .route("/api/models", get(list_models))
         .route("/api/models/scan", post(scan_models))
+        .route("/api/models/discover", post(discover_models))
+        .route("/api/models/add", post(add_model))
         .route("/api/models/favorite", post(toggle_fav))
         .route("/api/models/check", post(check_model))
         .route("/api/auto/rank", post(auto_rank))
+        .route("/api/auto/select", post(auto_select_handler))
+        .route("/api/auto/selected", get(auto_selected))
         .route("/api/chat", post(chat))
         .route("/api/chat/:id/cancel", post(cancel_chat))
         .route("/api/conversations", get(conversations))
@@ -1451,4 +1838,35 @@ pub fn router(state: St) -> Router {
 /// porque en Android cualquier otra app del teléfono puede llegar a `127.0.0.1`.
 pub fn secured_router(state: St, token: String) -> Router {
     build_router(state, Some(token))
+}
+
+#[cfg(test)]
+mod routing_policy_tests {
+    use super::*;
+
+    #[test]
+    fn opencode_free_catalog_models_are_informational_for_external_clients() {
+        let open_code = ProviderSpec {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            base_url: "https://opencode.ai/inference/openai/v1".into(),
+            protocol: Protocol::OpenAiCompat,
+            key_required: true,
+        };
+        assert!(opencode_free_external_blocked(
+            &open_code,
+            "deepseek-v4.1-flash-free",
+            Some(true)
+        ));
+        assert!(externally_routable(&open_code, "paid-model", Some(false)));
+        let open_code_paid = ProviderSpec {
+            base_url: "https://opencode.ai/inference/openai/v1".into(),
+            ..open_code
+        };
+        assert!(externally_routable(
+            &open_code_paid,
+            "paid-model",
+            Some(false)
+        ));
+    }
 }

@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Bot, Pencil, RotateCw, Volume2, VolumeX } from 'lucide-react'
+import { Bot, LoaderCircle, Pencil, RotateCw, Volume2, VolumeX } from 'lucide-react'
 import { CopyButton, Markdown } from './markdown'
 
 export type Msg = { id?: string; role: string; content: string; model?: string | null }
@@ -49,9 +49,10 @@ export function MessageView({ m, last, busy, speaking, canSpeak, onSpeak, onRege
         {m.content ? <Markdown text={m.content} /> : (
           <p className="flex items-center gap-1.5 py-2 text-sm text-muted-foreground" role="status">
             <span className="size-1.5 animate-pulse rounded-full bg-primary" /><span className="size-1.5 animate-pulse rounded-full bg-primary [animation-delay:150ms]" /><span className="size-1.5 animate-pulse rounded-full bg-primary [animation-delay:300ms]" />
-            <span className="ml-1">Pensando…</span>
+            <span className="ml-1">{m.model ? `Generando con ${m.model}…` : 'Preparando modelo…'}</span>
           </p>
         )}
+        {busy && last && m.model && <p className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/5 px-2 py-1 text-xs text-muted-foreground" role="status"><LoaderCircle className="size-3 animate-spin text-primary" aria-hidden />En directo · {m.model}</p>}
         {m.content && !(busy && last) && (
           <div className="mt-1 flex flex-wrap items-center gap-1">
             <CopyButton text={m.content} />
@@ -61,9 +62,9 @@ export function MessageView({ m, last, busy, speaking, canSpeak, onSpeak, onRege
               </button>
             )}
             {last && <button className={act} onClick={onRegenerate} disabled={busy}><RotateCw className="size-3.5" aria-hidden />Regenerar</button>}
-            {m.model && <span className="ml-1 truncate text-xs text-muted-foreground/70">{m.model}</span>}
           </div>
         )}
+        {m.content && m.model && <p className="mt-1 truncate text-xs text-muted-foreground/70">{m.model}{busy && last ? ' · generando' : ''}</p>}
       </div>
     </li>
   )

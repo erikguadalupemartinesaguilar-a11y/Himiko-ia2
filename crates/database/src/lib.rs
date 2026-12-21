@@ -84,6 +84,12 @@ const MIGRATIONS: &[&str] = &[
         cursor INTEGER NOT NULL DEFAULT 0, last_task TEXT,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
      );",
+    // v4: catálogo unificado de modelos (última comprobación y motivo de fallo) y ajustes persistidos
+    "ALTER TABLE models ADD COLUMN last_checked_at TEXT;
+     ALTER TABLE models ADD COLUMN last_error TEXT;
+     CREATE TABLE app_settings (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL
+     );",
 ];
 
 pub struct Database {
@@ -209,6 +215,8 @@ pub struct ModelRow {
     pub limits_note: Option<String>,
     pub requires_subscription: bool,
     pub source: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 fn default_price_kind() -> String {
@@ -429,7 +437,7 @@ impl Database {
     }
 
     /// Inserta/actualiza un modelo desde el catálogo oficial con su clasificación de precio.
-    /// Un escaneo nuevo deja `available` en desconocido (NULL) hasta volver a probarlo.
+    /// Un escaneo nuevo deja `available` y la última comprobación en desconocido hasta volver a probarlo.
     pub fn upsert_model_meta(&self, provider_id: &str, name: &str, m: &ModelMeta) -> Result<()> {
         let kind = if m.price_kind.is_empty() {
             "unknown"
@@ -438,13 +446,14 @@ impl Database {
         };
         self.conn
             .execute(
-                "INSERT INTO models (id, provider_id, name, is_free, context_length, price_kind, pricing_basis, limits_note, requires_subscription, source, available)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL)
+                "INSERT INTO models (id, provider_id, name, is_free, context_length, price_kind, pricing_basis, limits_note, requires_subscription, source, available, last_checked_at, last_error)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,NULL,NULL)
                  ON CONFLICT(provider_id, name) DO UPDATE SET
                     is_free = excluded.is_free, context_length = excluded.context_length,
                     price_kind = excluded.price_kind, pricing_basis = excluded.pricing_basis,
                     limits_note = excluded.limits_note, requires_subscription = excluded.requires_subscription,
-                    source = excluded.source, available = NULL, latency_ms = NULL",
+                    source = excluded.source, available = NULL, latency_ms = NULL,
+                    last_checked_at = NULL, last_error = NULL",
                 params![
                     format!("{provider_id}/{name}"),
                     provider_id,
@@ -462,31 +471,72 @@ impl Database {
             .map(|_| ())
     }
 
+    /// Asegura que exista la fila del modelo sin sobrescribir metadatos ya conocidos del catálogo.
+    pub fn ensure_model(&self, provider_id: &str, name: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO models (id, provider_id, name, available) VALUES (?1,?2,?3,NULL)
+                 ON CONFLICT(provider_id, name) DO NOTHING",
+                params![format!("{provider_id}/{name}"), provider_id, name],
+            )
+            .map_err(db_err)
+            .map(|_| ())
+    }
+
     pub fn set_model_availability(
         &self,
         provider_id: &str,
         name: &str,
         available: bool,
         latency_ms: Option<u32>,
+        error: Option<&str>,
     ) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE models SET available = ?3, latency_ms = ?4 WHERE provider_id = ?1 AND name = ?2",
-                params![provider_id, name, available as i64, latency_ms],
+                "UPDATE models SET available = ?3, latency_ms = ?4, last_error = ?5,
+                    last_checked_at = CURRENT_TIMESTAMP
+                 WHERE provider_id = ?1 AND name = ?2",
+                params![provider_id, name, available as i64, latency_ms, error],
             )
             .map_err(db_err)
             .map(|_| ())
     }
 
-    /// Un escaneo nuevo invalida las comprobaciones anteriores del proveedor: los modelos que
-    /// ya no aparecen en el catálogo dejan de figurar como disponibles hasta probarse de nuevo.
+    /// Un escaneo nuevo invalida las comprobaciones anteriores del proveedor.
     pub fn reset_provider_availability(&self, provider_id: &str) -> Result<usize> {
         self.conn
             .execute(
-                "UPDATE models SET available = NULL, latency_ms = NULL WHERE provider_id = ?1",
+                "UPDATE models SET available = NULL, latency_ms = NULL,
+                    last_checked_at = NULL, last_error = NULL WHERE provider_id = ?1",
                 params![provider_id],
             )
             .map_err(db_err)
+    }
+
+    /// Ajuste persistente del núcleo (p. ej. modelo elegido por AUTO AI).
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(db_err)
+            .map(|_| ())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(db_err(other)),
+            })
     }
 
     pub fn toggle_favorite(&self, model_id: &str) -> Result<()> {
@@ -502,7 +552,7 @@ impl Database {
     pub fn list_models(&self, provider_id: Option<&str>) -> Result<Vec<ModelRow>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, provider_id, name, is_free, available, favorite, latency_ms, context_length, price_kind, pricing_basis, limits_note, requires_subscription, source FROM models WHERE (?1 IS NULL OR provider_id = ?1) ORDER BY provider_id, name")
+            .prepare("SELECT id, provider_id, name, is_free, available, favorite, latency_ms, context_length, price_kind, pricing_basis, limits_note, requires_subscription, source, last_checked_at, last_error FROM models WHERE (?1 IS NULL OR provider_id = ?1) ORDER BY provider_id, name")
             .map_err(db_err)?;
         let rows = st
             .query_map(params![provider_id], |r| {
@@ -520,6 +570,8 @@ impl Database {
                     limits_note: r.get(10)?,
                     requires_subscription: r.get::<_, i64>(11)? != 0,
                     source: r.get(12)?,
+                    last_checked_at: r.get(13)?,
+                    last_error: r.get(14)?,
                 })
             })
             .map_err(db_err)?;
@@ -1192,15 +1244,36 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         db.ensure_provider("groq", "Groq", "u").unwrap();
         db.upsert_model("groq", "m1", Some(true), None).unwrap();
-        db.set_model_availability("groq", "m1", true, Some(120))
+        db.set_model_availability("groq", "m1", true, Some(120), None)
             .unwrap();
-        assert_eq!(
-            db.list_models(Some("groq")).unwrap()[0].available,
-            Some(true)
-        );
+        let checked = &db.list_models(Some("groq")).unwrap()[0];
+        assert_eq!(checked.available, Some(true));
+        assert!(checked.last_checked_at.is_some());
+        assert!(checked.last_error.is_none());
         assert_eq!(db.reset_provider_availability("groq").unwrap(), 1);
         let m = &db.list_models(Some("groq")).unwrap()[0];
         assert_eq!(m.available, None);
         assert_eq!(m.latency_ms, None);
+        assert_eq!(m.last_checked_at, None);
+    }
+
+    #[test]
+    fn settings_and_model_failure_reason_persist() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_setting("auto_selected").unwrap(), None);
+        db.set_setting("auto_selected", "groq\u{0}m1").unwrap();
+        db.set_setting("auto_selected", "groq\u{0}m2").unwrap();
+        assert_eq!(
+            db.get_setting("auto_selected").unwrap().as_deref(),
+            Some("groq\u{0}m2")
+        );
+        db.ensure_provider("groq", "Groq", "u").unwrap();
+        db.ensure_model("groq", "m1").unwrap();
+        db.set_model_availability("groq", "m1", false, None, Some("HTTP 404"))
+            .unwrap();
+        let m = &db.list_models(Some("groq")).unwrap()[0];
+        assert_eq!(m.available, Some(false));
+        assert_eq!(m.last_error.as_deref(), Some("HTTP 404"));
+        assert!(m.last_checked_at.is_some());
     }
 }

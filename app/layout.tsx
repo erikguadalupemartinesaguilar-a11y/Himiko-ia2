@@ -4,6 +4,11 @@ import './globals.css'
 export const metadata: Metadata = {
   title: 'HIMIKO IA',
   description: 'Asistente de inteligencia artificial: chat, voz y herramientas',
+  applicationName: 'HIMIKO IA',
+  icons: {
+    icon: [{ url: '/icon.png', sizes: '512x512', type: 'image/png' }, { url: '/icon-32x32.png', sizes: '32x32', type: 'image/png' }],
+    apple: [{ url: '/apple-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
 }
 
 export const viewport: Viewport = {

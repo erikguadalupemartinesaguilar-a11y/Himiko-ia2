@@ -119,6 +119,18 @@ jobs:
       - name: Instalar dependencias de la interfaz
         run: pnpm install --frozen-lockfile 2>&1 | tee logs/pnpm-install.log
 
+      - name: Formato Rust
+        run: cargo fmt --all -- --check 2>&1 | tee logs/cargo-fmt.log
+
+      - name: Clippy Rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee logs/cargo-clippy.log
+
+      - name: TypeScript
+        run: pnpm exec tsc --noEmit 2>&1 | tee logs/typescript.log
+
+      - name: Compilación Next.js estática
+        run: pnpm build:export 2>&1 | tee logs/next-build.log
+
       - name: Pruebas del núcleo Rust (anfitrión)
         id: tests
         run: cargo test --workspace --locked 2>&1 | tee logs/cargo-test.log

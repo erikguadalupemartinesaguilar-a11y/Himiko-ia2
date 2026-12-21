@@ -1,5 +1,6 @@
 'use client'
 
+import Image from 'next/image'
 import { Cable, Cpu, MessageSquare, Pencil, Plus, Search, Settings, Trash2, Wrench } from 'lucide-react'
 
 export type Conv = { id: string; title: string }
@@ -11,6 +12,10 @@ export function Sidebar({ convs, activeId, search, onSearch, onNew, onOpen, onRe
 }) {
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 p-3">
+      <div className="flex items-center gap-2 px-1 pt-1">
+        <Image src="/icon.png" alt="" width={28} height={28} className="size-7 rounded-lg" />
+        <span className="text-sm font-semibold tracking-wide">HIMIKO IA</span>
+      </div>
       <button onClick={onNew} className="flex items-center gap-2 rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90">
         <Plus className="size-4" aria-hidden />Nueva conversación
       </button>

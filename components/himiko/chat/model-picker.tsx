@@ -1,8 +1,9 @@
 'use client'
 
 import { useMemo, useState } from 'react'
-import { Check, ChevronDown, Search, Sparkles, X } from 'lucide-react'
-import { isUsable, modelKey, type Model } from '../kit'
+import { Check, ChevronDown, Loader2, Search, Sparkles, X } from 'lucide-react'
+import { api, refresh } from '@/lib/api'
+import { isSelectable, modelKey, type Model } from '../kit'
 
 export const AUTO = 'auto'
 
@@ -17,19 +18,35 @@ export function ModelPicker({ models, value, onChange, onManage }: {
   models: Model[]; value: string; onChange: (k: string) => void; onManage: () => void
 }) {
   const [open, setOpen] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [discoveryErrors, setDiscoveryErrors] = useState<string[]>([])
   const [q, setQ] = useState('')
-  const usable = useMemo(() => models.filter(isUsable), [models])
-  const filtered = useMemo(() => usable.filter((m) => `${m.provider} ${m.name}`.toLowerCase().includes(q.toLowerCase())), [usable, q])
+  const selectable = useMemo(() => models.filter(isSelectable), [models])
+  const filtered = useMemo(() => selectable.filter((m) => `${m.provider} ${m.name}`.toLowerCase().includes(q.toLowerCase())), [selectable, q])
   const groups = useMemo(() => {
     const g = new Map<string, Model[]>()
     for (const m of filtered) g.set(m.provider, [...(g.get(m.provider) ?? []), m])
     return [...g.entries()]
   }, [filtered])
   const pick = (k: string) => { onChange(k); setOpen(false); setQ('') }
+  // Al abrir: refresca la lista y descubre catálogos de proveedores configurados que aún no tienen modelos.
+  const openPicker = () => {
+    setOpen(true)
+    setLoading(true)
+    void (async () => {
+      try {
+        const result = await api<{ errors?: string[] }>('/models/discover', { method: 'POST', body: {} })
+        setDiscoveryErrors(result.errors ?? [])
+      } catch (e) {
+        setDiscoveryErrors([e instanceof Error ? e.message : 'No se pudo consultar el catálogo de proveedores.'])
+      }
+      try { await refresh('/models') } finally { setLoading(false) }
+    })()
+  }
 
   return (
     <>
-      <button type="button" onClick={() => setOpen(true)} aria-haspopup="dialog"
+      <button type="button" onClick={openPicker} aria-haspopup="dialog"
         className="inline-flex max-w-[60vw] items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-sm font-medium transition-colors hover:bg-secondary">
         {value === AUTO && <Sparkles className="size-3.5 text-primary" aria-hidden />}
         <span className="truncate">{modelLabel(value, models)}</span>
@@ -44,10 +61,10 @@ export function ModelPicker({ models, value, onChange, onManage }: {
             </div>
             <button onClick={() => pick(AUTO)} className={`flex items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors hover:bg-secondary ${value === AUTO ? 'border-primary' : 'border-border'}`}>
               <Sparkles className="size-5 text-primary" aria-hidden />
-              <span className="flex-1"><span className="block text-sm font-medium">Automático</span><span className="block text-xs text-muted-foreground">HIMIKO elige el mejor modelo disponible y prefiere los gratuitos.</span></span>
+              <span className="flex-1"><span className="block text-sm font-medium">Automático</span><span className="block text-xs text-muted-foreground">HIMIKO descubre, prueba y elige el mejor modelo disponible; prefiere gratuitos o locales.</span></span>
               {value === AUTO && <Check className="size-4 text-primary" aria-hidden />}
             </button>
-            {usable.length > 6 && (
+            {selectable.length > 6 && (
               <label className="relative mt-3 block">
                 <Search className="absolute left-3 top-2.5 size-4 text-muted-foreground" aria-hidden />
                 <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar modelo…" aria-label="Buscar modelo"
@@ -55,9 +72,18 @@ export function ModelPicker({ models, value, onChange, onManage }: {
               </label>
             )}
             <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
-              {usable.length === 0 && (
+              {discoveryErrors.length > 0 && (
+                <div role="status" className="mb-2 rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
+                  <p className="font-medium">No se pudieron descubrir algunos catálogos:</p>
+                  {discoveryErrors.map((error) => <p key={error} className="mt-1 break-words">{error}</p>)}
+                </div>
+              )}
+              {loading && selectable.length === 0 && (
+                <p className="flex items-center gap-2 rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" aria-hidden />Buscando modelos en los proveedores configurados…</p>
+              )}
+              {!loading && selectable.length === 0 && (
                 <p className="rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">
-                  No hay modelos verificados y libres ahora mismo. Conecta un proveedor, busca sus modelos y pulsa «Probar» en los que quieras usar; los ocupados o limitados no se ofrecen hasta que se liberen.
+                  No hay modelos en el catálogo. Conecta un proveedor, añade su clave y pulsa «Escanear modelos»; los modelos de pago o de precio desconocido se pueden usar manualmente aquí, pero AUTO solo los elegirá si lo autorizas.
                 </p>
               )}
               {groups.map(([provider, list]) => (
@@ -68,7 +94,9 @@ export function ModelPicker({ models, value, onChange, onManage }: {
                       <li key={m.id}>
                         <button onClick={() => pick(modelKey(m))} className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-sm transition-colors hover:bg-secondary">
                           <span className="flex-1 truncate">{m.name}</span>
+                          {m.local && <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-muted-foreground">local</span>}
                           {m.is_free && <span className="rounded-full bg-accent/15 px-2 py-0.5 text-xs text-accent">gratis</span>}
+                          {m.available === null && <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-muted-foreground">sin probar</span>}
                           {value === modelKey(m) && <Check className="size-4 text-primary" aria-hidden />}
                         </button>
                       </li>

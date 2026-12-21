@@ -15,6 +15,47 @@ pub enum Mode {
 pub struct Candidate {
     pub model: ScannedModel,
     pub latency_ms: Option<u32>,
+    /// Los endpoints locales no facturan por llamada y tienen prioridad en AUTO.
+    pub local: bool,
+}
+
+/// Orden solicitado por HIMIKO FREE MODEL ROUTER. Los nombres se comparan sobre el
+/// identificador publicado por el proveedor; los modelos siguen necesitando precio gratuito
+/// confirmado para entrar en la ruta.
+fn free_router_priority(c: &Candidate) -> usize {
+    let id: String = format!("{} {}", c.model.provider, c.model.info.id)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let aliases: [&[&str]; 4] = [
+        &[
+            "deepseekv41flashfree",
+            "deepseekv4flash20260731free",
+            "deepseekv4flash0731free",
+            "deepseekv41flash1214",
+            "deepseekv4flash1214",
+            "deepseekv41flash",
+        ],
+        &[
+            "mimov26flashfree",
+            "mimov26flashmopdfree",
+            "mimov26flash",
+            "mimov2flash",
+            "mimoflash",
+        ],
+        &[
+            "nemotron35lightningfree",
+            "nemotron35lightning",
+            "nemotron3lightning",
+            "nemotronlightning",
+        ],
+        &["bigpickle", "bigpicklev"],
+    ];
+    aliases
+        .iter()
+        .position(|names| names.iter().any(|name| id.contains(name)))
+        .unwrap_or(aliases.len())
 }
 
 /// Devuelve los candidatos en orden de preferencia (el resto sirve de respaldo).
@@ -29,8 +70,8 @@ pub fn rank(cands: &[Candidate], mode: Mode, allow_paid: bool) -> Vec<&Candidate
             }
             let free = c.model.info.is_free;
             match mode {
-                Mode::FreeOnly => free == Some(true),
-                _ => allow_paid || free == Some(true),
+                Mode::FreeOnly => c.local || free == Some(true),
+                _ => c.local || allow_paid || free == Some(true),
             }
         })
         .filter(|c| match mode {
@@ -45,7 +86,15 @@ pub fn rank(cands: &[Candidate], mode: Mode, allow_paid: bool) -> Vec<&Candidate
     match mode {
         Mode::Fastest => v.sort_by_key(|c| latency(c)),
         Mode::BestQuality => v.sort_by_key(|c| std::cmp::Reverse(ctx(c))),
-        _ => v.sort_by_key(|c| (c.model.info.is_free != Some(true), latency(c))),
+        Mode::FreeOnly => v.sort_by_key(|c| (!c.local, free_router_priority(c), latency(c))),
+        _ => v.sort_by_key(|c| {
+            (
+                !c.local,
+                c.model.info.is_free != Some(true),
+                free_router_priority(c),
+                latency(c),
+            )
+        }),
     }
     v
 }
@@ -80,6 +129,7 @@ mod tests {
         Candidate {
             model: mi(id, free, ctx),
             latency_ms: lat,
+            local: false,
         }
     }
 
@@ -116,6 +166,46 @@ mod tests {
         let mut x = c("a", Some(true), 1, None);
         x.model.available = Some(false);
         assert!(rank(&[x], Mode::Auto, true).is_empty());
+    }
+
+    #[test]
+    fn free_router_uses_requested_sequence_then_other_confirmed_free_models() {
+        let v = vec![
+            c("other-free", Some(true), 1, Some(1)),
+            c("big-pickle", Some(true), 1, Some(50)),
+            c("nemotron-3.5-lightning-free", Some(true), 1, Some(50)),
+            c("xiaomi/mimo-v2.6-flash-mopd:free", Some(true), 1, Some(50)),
+            c(
+                "deepseek/deepseek-v4-flash-20260731:free",
+                Some(true),
+                1,
+                Some(50),
+            ),
+            c("paid-deepseek-v4.1-flash-1214", Some(false), 1, Some(0)),
+            c("unknown-mimo-v2.6-flash", None, 1, Some(0)),
+        ];
+        let r = rank(&v, Mode::FreeOnly, false);
+        let ids: Vec<_> = r.iter().map(|x| x.model.info.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "deepseek/deepseek-v4-flash-20260731:free",
+                "xiaomi/mimo-v2.6-flash-mopd:free",
+                "nemotron-3.5-lightning-free",
+                "big-pickle",
+                "other-free"
+            ]
+        );
+    }
+
+    #[test]
+    fn local_model_precedes_cloud_free_and_is_eligible_in_free_only() {
+        let mut local = c("llama-local", None, 1, Some(500));
+        local.local = true;
+        let cloud = c("other-free", Some(true), 1, Some(1));
+        let candidates = [cloud, local];
+        let ranked = rank(&candidates, Mode::FreeOnly, false);
+        assert_eq!(ranked[0].model.info.id, "llama-local");
     }
 
     #[test]

@@ -1,11 +1,12 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import Image from 'next/image'
 import { Headphones, Menu, SquarePen } from 'lucide-react'
 import { api, errMsg, refresh, streamChat, useApi } from '@/lib/api'
 import { useAllowPaid, useStoredModel, useVoicePrefs } from '@/lib/prefs'
 import { canListen, canSpeak, listen, listenError, speak, type Listener } from '@/lib/voice'
-import { isUsable, modelKey, splitKey, type Model } from '../kit'
+import { isSelectable, modelKey, splitKey, type Model } from '../kit'
 import { Composer, type Attachment } from './composer'
 import { ConfirmDialog, PromptDialog } from './dialogs'
 import { MessageView, type Msg } from './message'
@@ -48,9 +49,9 @@ export function Chat({ onNavigate }: { onNavigate: (view: string) => void }) {
   const prefsRef = useRef(prefs)
   prefsRef.current = prefs
 
-  const hasUsable = models.some(isUsable)
-  // Si el modelo elegido ya no está verificado o su agente está ocupado, se vuelve a Automático.
-  const effectiveTarget = target === AUTO || models.some((m) => isUsable(m) && modelKey(m) === target) ? target : AUTO
+  const hasUsable = models.some(isSelectable)
+  // Si el modelo elegido ya no está disponible o fue bloqueado, se vuelve a Automático.
+  const effectiveTarget = target === AUTO || models.some((m) => isSelectable(m) && modelKey(m) === target) ? target : AUTO
 
   useEffect(() => {
     const el = scroller.current
@@ -239,6 +240,8 @@ export function Chat({ onNavigate }: { onNavigate: (view: string) => void }) {
           <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 py-4">
             {empty ? (
               <div className="msg-in m-auto flex max-w-md flex-col items-center gap-3 py-10 text-center">
+                <Image src="/icon.png" alt="HIMIKO IA" width={84} height={84} priority className="size-20 rounded-2xl border border-border object-contain" />
+                <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">HIMIKO IA</p>
                 <h1 className="text-balance text-2xl font-semibold">¿En qué puedo ayudarte?</h1>
                 {modelsError ? (
                   <p className="text-sm text-muted-foreground">No se pudo contactar con el núcleo de HIMIKO. Cierra y vuelve a abrir la aplicación.</p>

@@ -85,22 +85,30 @@ export function NeedProject() {
 
 export type AgentState = 'available' | 'busy' | 'limited' | 'blocked'
 export type PriceKind = 'free' | 'free_limited' | 'free_trial' | 'paid' | 'unknown'
+export type AccessKind = 'local' | 'free' | 'free_trial' | 'paid' | 'unknown'
 export type Model = {
   id: string; provider: string; name: string; is_free: boolean | null; available: boolean | null
   favorite: boolean; latency_ms: number | null; capabilities: string[]
   price_kind?: PriceKind; pricing_basis?: string | null; limits_note?: string | null
   requires_subscription?: boolean; source?: string | null; agent_state?: AgentState
-  agent_reason?: string | null; usable?: boolean
+  agent_reason?: string | null; usable?: boolean; selectable?: boolean
+  access_kind?: AccessKind; local?: boolean; protocol?: string
+  last_checked_at?: string | null; last_error?: string | null
+  externally_routable?: boolean; routing_note?: string | null
 }
 export const modelKey = (m: Pick<Model, 'provider' | 'name'>) => `${m.provider}\u0000${m.name}`
 /** Solo es utilizable si el núcleo lo marca como tal (verificado, agente libre y proveedor con clave activa). */
 export const isUsable = (m: Model) =>
   m.usable !== undefined ? m.usable : m.available === true && (m.agent_state ?? 'available') === 'available'
+/** Se puede elegir en el selector: existe en el catálogo y no está confirmado como no disponible ni bloqueado. */
+export const isSelectable = (m: Model) =>
+  m.selectable !== undefined ? m.selectable : m.available !== false && (m.agent_state ?? 'available') !== 'blocked'
 
 export const AGENT_STATE_LABEL: Record<AgentState, string> = {
   available: 'Disponible', busy: 'Ocupado', limited: 'Limitado', blocked: 'Bloqueado',
 }
-export function priceLabel(m: Pick<Model, 'price_kind' | 'is_free'>) {
+export function priceLabel(m: Pick<Model, 'price_kind' | 'is_free' | 'local' | 'access_kind'>) {
+  if (m.local || m.access_kind === 'local') return 'Local (en este dispositivo)'
   switch (m.price_kind) {
     case 'free': return 'Gratis (confirmado por el proveedor)'
     case 'free_limited': return 'Gratis con límites no detallados'
@@ -110,16 +118,26 @@ export function priceLabel(m: Pick<Model, 'price_kind' | 'is_free'>) {
   }
 }
 
+export function accessLabel(m: Pick<Model, 'access_kind' | 'price_kind' | 'is_free' | 'local'>) {
+  switch (m.access_kind) {
+    case 'local': return 'Local'
+    case 'free': return 'Gratuito'
+    case 'free_trial': return 'Prueba gratuita'
+    case 'paid': return 'De pago'
+    default: return priceLabel(m)
+  }
+}
+
 export function ModelSelect({ models, value, onChange, label = 'Modelo', onlyUsable = true, emptyLabel }: { models: Model[]; value: string; onChange: (v: string) => void; label?: string; onlyUsable?: boolean; emptyLabel?: string }) {
-  const list = onlyUsable ? models.filter(isUsable) : models
+  const list = onlyUsable ? models.filter(isSelectable) : models
   return (
     <label className="flex flex-col gap-1 text-xs text-muted-foreground">
       {label}
       <select value={value} onChange={(e) => onChange(e.target.value)} className={inputCls} disabled={list.length === 0}>
-        <option value="">{list.length === 0 ? 'No hay modelos verificados y libres' : (emptyLabel ?? 'Elegir modelo…')}</option>
+        <option value="">{list.length === 0 ? 'No hay modelos en el catálogo; conecta y escanea un proveedor' : (emptyLabel ?? 'Elegir modelo…')}</option>
         {list.map((m) => (
           <option key={m.id} value={modelKey(m)}>
-            {m.provider} / {m.name}{m.is_free ? ' (gratis)' : ''}
+            {m.provider} / {m.name}{m.local || m.access_kind === 'local' ? ' (local)' : m.is_free ? ' (gratis)' : m.available === null ? ' (sin probar)' : ''}
           </option>
         ))}
       </select>

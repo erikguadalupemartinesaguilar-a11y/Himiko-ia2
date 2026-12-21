@@ -20,6 +20,18 @@ pub struct ProviderSpec {
     pub key_required: bool,
 }
 
+impl ProviderSpec {
+    /// Proveedor local: Ollama o un endpoint propio que apunta a este dispositivo.
+    pub fn is_local(&self) -> bool {
+        let u = self.base_url.to_ascii_lowercase();
+        self.id != "opencode-local"
+            && (self.id == "ollama"
+                || u.contains("://localhost")
+                || u.contains("://127.0.0.1")
+                || u.contains("://[::1]"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -121,7 +133,14 @@ pub fn catalog() -> Vec<ProviderSpec> {
         spec(
             "deepseek",
             "DeepSeek",
-            "https://api.deepseek.com/v1",
+            "https://api.deepseek.com",
+            OpenAiCompat,
+            true,
+        ),
+        spec(
+            "xiaomi-mimo",
+            "Xiaomi MiMo API",
+            "https://api.xiaomimimo.com/v1",
             OpenAiCompat,
             true,
         ),
@@ -237,9 +256,11 @@ fn req(
 }
 
 pub fn build_models_request(p: &ProviderSpec, key: &str) -> HttpRequest {
-    let url = format!("{}/models", p.base_url);
+    // OpenCode publica su catálogo de inferencia en `/inference/v1/models`,
+    // mientras que las solicitudes de chat usan `/inference/openai/v1`.
+    let url = opencode_models_url(&p.base_url).unwrap_or_else(|| format!("{}/models", p.base_url));
     match p.protocol {
-        Protocol::OpenAiCompat => req("GET", url, bearer(p, key), None),
+        Protocol::OpenAiCompat => req("GET", url, auth_headers(p, key), None),
         Protocol::Anthropic => req(
             "GET",
             url,
@@ -253,11 +274,29 @@ pub fn build_models_request(p: &ProviderSpec, key: &str) -> HttpRequest {
     }
 }
 
+fn opencode_models_url(base_url: &str) -> Option<String> {
+    let (scheme, rest) = base_url.split_once("://")?;
+    let host = rest.split('/').next()?;
+    if host.eq_ignore_ascii_case("opencode.ai") {
+        Some(format!("{scheme}://{host}/inference/v1/models"))
+    } else {
+        None
+    }
+}
+
 fn bearer(p: &ProviderSpec, key: &str) -> Vec<(&'static str, String)> {
     if p.key_required {
         vec![("Authorization", format!("Bearer {key}"))]
     } else {
         vec![]
+    }
+}
+
+fn auth_headers(p: &ProviderSpec, key: &str) -> Vec<(&'static str, String)> {
+    if p.id == "xiaomi-mimo" {
+        vec![("api-key", key.into())]
+    } else {
+        bearer(p, key)
     }
 }
 
@@ -270,7 +309,7 @@ pub fn build_chat_request(
 ) -> HttpRequest {
     match p.protocol {
         Protocol::OpenAiCompat => {
-            let mut h = bearer(p, key);
+            let mut h = auth_headers(p, key);
             h.push(("Content-Type", "application/json".into()));
             req(
                 "POST",
@@ -383,13 +422,16 @@ pub fn parse_models(protocol: Protocol, body: &str) -> Result<Vec<ModelInfo>> {
             .flatten()
             .map(|m| {
                 let id = m["id"].as_str().unwrap_or_default().to_string();
-                let price = |k: &str| {
-                    m.pointer(&format!("/pricing/{k}"))
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<f64>().ok())
+                let price = |legacy: &str, current: &str| {
+                    m.pointer(&format!("/pricing/{legacy}"))
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+                        .or_else(|| m.pointer(current).and_then(Value::as_f64))
                 };
                 let (is_free, price_kind, pricing_basis, limits_note) =
-                    match (price("prompt"), price("completion")) {
+                    match (
+                        price("prompt", "/cost/text/input/price"),
+                        price("completion", "/cost/text/output/price"),
+                    ) {
                         (Some(a), Some(b)) if a == 0.0 && b == 0.0 => (
                             Some(true),
                             PriceKind::Free,
@@ -413,7 +455,7 @@ pub fn parse_models(protocol: Protocol, body: &str) -> Result<Vec<ModelInfo>> {
                 ModelInfo {
                     id,
                     is_free,
-                    context_length: m["context_length"].as_u64(),
+                    context_length: m["context_length"].as_u64().or_else(|| m.pointer("/limit/context").and_then(Value::as_u64)),
                     price_kind,
                     pricing_basis,
                     limits_note,
@@ -478,7 +520,37 @@ mod tests {
 
     #[test]
     fn catalog_has_all_required_providers() {
-        assert!(catalog().len() >= 17);
+        assert!(catalog().len() >= 18);
+        assert_eq!(find("deepseek").base_url, "https://api.deepseek.com");
+        assert_eq!(
+            find("xiaomi-mimo").base_url,
+            "https://api.xiaomimimo.com/v1"
+        );
+    }
+
+    #[test]
+    fn xiaomi_mimo_uses_documented_api_key_header() {
+        let p = find("xiaomi-mimo");
+        let req = build_chat_request(&p, "mimo-secret", "mimo-v2.6-flash", &msgs(), true);
+        assert!(req
+            .headers
+            .contains(&("api-key".into(), "mimo-secret".into())));
+        assert!(!req.headers.iter().any(|(name, _)| name == "Authorization"));
+        assert_eq!(req.url, "https://api.xiaomimimo.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn openrouter_free_alternatives_are_catalogued_as_free_not_guessed() {
+        let body = r#"{"data":[
+          {"id":"deepseek/deepseek-v4-flash-20260731:free","pricing":{"prompt":"0","completion":"0"}},
+          {"id":"xiaomi/mimo-v2.6-flash-mopd:free","pricing":{"prompt":"0","completion":"0"}},
+          {"id":"deepseek/deepseek-v4.1-flash","pricing":{"prompt":"0.1","completion":"0.2"}},
+          {"id":"xiaomi/mimo-v2.6-flash"}] }"#;
+        let models = parse_models(Protocol::OpenAiCompat, body).unwrap();
+        assert_eq!(models[0].is_free, Some(true));
+        assert_eq!(models[1].price_kind, PriceKind::Free);
+        assert_eq!(models[2].is_free, Some(false));
+        assert_eq!(models[3].price_kind, PriceKind::Unknown);
     }
 
     #[test]
@@ -555,6 +627,29 @@ mod tests {
         assert_eq!(m[0].is_free, Some(true));
         assert_eq!(m[1].is_free, Some(false));
         assert_eq!(m[2].is_free, None);
+    }
+
+    #[test]
+    fn opencode_uses_its_catalog_route_and_parses_cost_metadata() {
+        let p = spec(
+            "opencode",
+            "OpenCode",
+            "https://opencode.ai/inference/openai/v1",
+            Protocol::OpenAiCompat,
+            true,
+        );
+        assert_eq!(
+            build_models_request(&p, "test").url,
+            "https://opencode.ai/inference/v1/models"
+        );
+        let models = parse_models(
+            Protocol::OpenAiCompat,
+            r#"{"data":[{"id":"deepseek-v4.1-flash-free","cost":{"text":{"input":{"price":0},"output":{"price":0}}},"limit":{"context":262144}},{"id":"paid","cost":{"text":{"input":{"price":0.2},"output":{"price":0.4}}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].is_free, Some(true));
+        assert_eq!(models[0].context_length, Some(262144));
+        assert_eq!(models[1].is_free, Some(false));
     }
 
     #[test]

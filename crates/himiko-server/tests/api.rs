@@ -428,7 +428,10 @@ async fn official_opencode_server_discovers_generates_and_auto_falls_back_with_h
 async fn official_opencode_server_sends_chat_request() {
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = spawn_opencode_server(false, captured.clone()).await;
-    let (api, _) = start().await;
+    // Mantener vivo el TempDir mientras el servidor de prueba conserva abierta
+    // su conexión SQLite. El patrón `_` lo descartaría inmediatamente y dejaría
+    // la conexión apuntando a una base cuyo archivo/directorio ya fue eliminado.
+    let (api, _db_dir) = start().await;
     api.json(
         "POST",
         "/api/opencode-local/connect",

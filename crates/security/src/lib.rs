@@ -112,6 +112,12 @@ impl EncryptedFileStore {
     fn write_map(&self, m: &BTreeMap<String, String>) -> Result<()> {
         let sec = |e: String| HimikoError::Security(e);
         let t = serde_json::to_string(m).map_err(|e| sec(e.to_string()))?;
+        // SecretStore can be used with an app-specific or freshly-created test directory.
+        // Ensure its parent exists before the atomic temp-file write; keep the file beside
+        // the destination so rename remains atomic and retain all filesystem errors.
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| sec(e.to_string()))?;
+        }
         // Escritura atómica (temporal + renombrado): un corte a mitad no deja el almacén a medias.
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, t).map_err(|e| sec(e.to_string()))?;
@@ -287,6 +293,19 @@ mod store_robustness_tests {
         assert!(!p.with_extension("json.tmp").exists());
         assert_eq!(st.get("a").unwrap().as_deref(), Some("1"));
         assert_eq!(st.get("b").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn encrypted_store_creates_missing_parent_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("new").join("nested").join("secrets.enc.json");
+        let store = EncryptedFileStore::new(path.clone(), [7; 32]);
+        store.put("opencode", "test-password").unwrap();
+        assert_eq!(
+            store.get("opencode").unwrap().as_deref(),
+            Some("test-password")
+        );
+        assert!(!fs::read_to_string(path).unwrap().contains("test-password"));
     }
 
     #[cfg(unix)]
